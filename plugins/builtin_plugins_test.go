@@ -15,6 +15,10 @@ import (
 
 var expectedKeys = []string{"alibaba", "doubao", "google", "hailuo", "jimeng", "kling", "sora", "sunoapi", "vertex-ai", "vidu", "xai"}
 
+// Image-only task plugins claim the openai_image host protocol rather than
+// openai_responses, so they are kept apart from expectedKeys.
+var imagePluginKeys = []string{"kie"}
+
 // The built-in request processing plugins and the stage hooks each exports.
 var requestPluginHooks = map[string][]string{
 	"auto-reasoning":     {"request"},
@@ -163,7 +167,7 @@ func TestBuiltInTaskPluginResponsesAndUsageContracts(t *testing.T) {
 	}
 	// Every other directory holds a request processing plugin, which has no
 	// task part.
-	allKeys := slices.Concat(expectedKeys, slices.Collect(maps.Keys(requestPluginHooks)))
+	allKeys := slices.Concat(expectedKeys, imagePluginKeys, slices.Collect(maps.Keys(requestPluginHooks)))
 	slices.Sort(allKeys)
 	assert.Equal(t, allKeys, actualKeys)
 
@@ -206,6 +210,60 @@ func TestBuiltInTaskPluginResponsesAndUsageContracts(t *testing.T) {
 			for usageKey, schema := range plugin.Meta.UsageSchema {
 				assert.NotEmpty(t, schema.Description, usageKey)
 			}
+		})
+	}
+}
+
+func TestBuiltInImagePluginOpenAIImageContract(t *testing.T) {
+	generation := jsplugin.DefaultRegistry.Generation()
+	require.NotNil(t, generation)
+
+	for _, key := range imagePluginKeys {
+		t.Run(key, func(t *testing.T) {
+			_, found := generation.Get(key)
+			require.True(t, found, "factory plugin was excluded from the active generation")
+
+			source, sourceErr := Source(key)
+			require.NoError(t, sourceErr)
+			registry := jsplugin.NewRegistry()
+			plugin, registerErr := registry.RegisterFactory(source, jsplugin.Options{Key: key})
+			require.NoError(t, registerErr)
+
+			var imageClaim jsplugin.ProtocolClaim
+			foundImage := false
+			for _, claim := range plugin.Meta.Protocols {
+				if claim.Name == "openai_image" {
+					imageClaim = claim
+					foundImage = true
+					break
+				}
+			}
+			require.True(t, foundImage, "openai_image claim must be present")
+			assert.Empty(t, imageClaim.Supports, "openai_image defines no modes")
+
+			for _, model := range plugin.Meta.Models {
+				binding, claimed := registry.Generation().LookupEndpoint("POST", "/v1/images/generations", model)
+				require.True(t, claimed, model)
+				assert.Same(t, plugin, binding.Plugin)
+				editBinding, editClaimed := registry.Generation().LookupEndpoint("POST", "/v1/images/edits", model)
+				require.True(t, editClaimed, model)
+				assert.Same(t, plugin, editBinding.Plugin)
+			}
+			for _, hook := range []string{"decodeRequest", "render"} {
+				callable, callableErr := plugin.Engine.HasCallablePath(t.Context(), "protocols", "openai_image", hook)
+				require.NoError(t, callableErr)
+				assert.True(t, callable, hook)
+			}
+			for _, hook := range []string{"buildSubmitRequest", "parseSubmitResponse", "buildQueryRequest", "parseTaskResult", "extractUsage", "extractUsageOnComplete"} {
+				assert.True(t, plugin.Engine.HasExport(hook), hook)
+			}
+			require.NotEmpty(t, plugin.Meta.UsageSchema)
+			assert.Contains(t, plugin.Meta.UsageSchema, "image_count")
+			assert.Equal(t, "count", plugin.Meta.UsageSchema["image_count"].Unit)
+			for usageKey, schema := range plugin.Meta.UsageSchema {
+				assert.NotEmpty(t, schema.Description, usageKey)
+			}
+			assert.NotEmpty(t, plugin.Meta.BaseURL)
 		})
 	}
 }
